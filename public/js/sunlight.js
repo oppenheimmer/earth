@@ -219,6 +219,7 @@
         ctx.imageSmoothingQuality = "high";
         ctx.drawImage(image, 0, 0, width, height);
         var data = ctx.getImageData(0, 0, width, height).data;
+        canvas.width = canvas.height = 0;    // free the 58 MB decode surface now, not at GC
         var last = height - 1;
 
         // Bilinear, wrapping in longitude and clamping in latitude. Nearest-neighbour is
@@ -442,6 +443,7 @@
             ctx.drawImage(image, 0, sy, sw - head, sh, headW, 0, w - headW, h);
         }
         var data = ctx.getImageData(0, 0, w, h).data;
+        canvas.width = canvas.height = 0;    // free the decode surface now, not at GC
         var lastX = w - 1, lastY = h - 1;
 
         // Bilinear, clamped rather than wrapped in both axes: the window carries DETAIL_MARGIN
@@ -780,6 +782,16 @@
      * changes nothing else about how the land reads.
      */
     function shade(rgb, lit, lights, relief, out) {
+        if (fullDaylight(lit)) {
+            // t clamps to 1, so s = 1 and warm = dark = 0: every night, twilight and lights
+            // term below is an exact zero and every factor an exact 1. This is the same
+            // arithmetic with those left out — bit-identical, not an approximation.
+            var dr = rgb[0] * relief, dg = rgb[1] * relief, db = rgb[2] * relief;
+            out[0] = dr > 255 ? 255 : dr;
+            out[1] = dg > 255 ? 255 : dg;
+            out[2] = db > 255 ? 255 : db;
+            return;
+        }
         var t = (lit + TWILIGHT_SIN) / (2 * TWILIGHT_SIN);
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         var s = t * t * (3 - 2 * t);                    // smoothstep across the twilight band
@@ -816,6 +828,16 @@
         out[0] = r > 255 ? 255 : r;
         out[1] = g > 255 ? 255 : g;
         out[2] = b > 255 ? 255 : b;
+    }
+
+    /**
+     * Past the twilight band: shade()'s ramp sits at exactly 1. The test is shade()'s own
+     * expression for t, so the two can never disagree about which side a pixel is on. Night
+     * lights are scaled by the complement of that ramp, so where this holds they contribute
+     * an exact zero and need not be sampled at all — about half the disc.
+     */
+    function fullDaylight(lit) {
+        return (lit + TWILIGHT_SIN) / (2 * TWILIGHT_SIN) >= 1;
     }
 
     /**
@@ -911,7 +933,8 @@
         var j0 = Math.max(0, Math.floor(b.y * scale)), j1 = Math.min(h - 1, Math.ceil((b.yMax + 1) * scale));
         var rgb = [0, 0, 0], lights = [0, 0, 0], out = [0, 0, 0], grad = [0, 0];
         var frame = terrain ? reliefFrame(sun) : null;
-        var point = [];
+        var invert = engine.inverter();
+        var lonLat = [0, 0];
         var j = j0;
 
         function renderRow(j) {
@@ -921,22 +944,22 @@
                 var px = i + 0.5 - tx;
                 var d2 = px * px + py * py;
                 if (d2 > (radius + 1) * (radius + 1)) continue;
-                point[0] = (i + 0.5) / scale;
-                point[1] = (j + 0.5) / scale;
-                var coord = projection.invert(point);
-                if (!coord || !isFinite(coord[0]) || !isFinite(coord[1])) continue;
+                var coord = invert((i + 0.5) / scale, (j + 0.5) / scale, lonLat);
+                if (!isFinite(coord[0]) || !isFinite(coord[1])) continue;
                 var x = px / radius, y = -py / radius;
                 var z2 = 1 - x * x - y * y;
                 var z = z2 > 0 ? Math.sqrt(z2) : 0;
                 var lit = x * sun[0] + y * sun[1] + z * sun[2];
                 var relief = 1;
-                if (frame) {
+                // reliefFactor is exactly 1 on the night side, so its gradient is not read.
+                if (frame && lit > 0) {
                     terrain.gradient(coord[0], coord[1], grad);
                     relief = reliefFactor(lit, x, y, z, frame, grad);
                 }
                 day.sample(coord[0], coord[1], rgb);
-                if (night) night.sample(coord[0], coord[1], lights);
-                shade(rgb, lit, night ? lights : null, relief, out);
+                var cityLights = night && !fullDaylight(lit) ? lights : null;
+                if (cityLights) night.sample(coord[0], coord[1], lights);
+                shade(rgb, lit, cityLights, relief, out);
                 data[k] = out[0];
                 data[k + 1] = out[1];
                 data[k + 2] = out[2];
@@ -992,30 +1015,32 @@
         var sun = sunVector();
         var rgb = [0, 0, 0], lights = [0, 0, 0], out = [0, 0, 0], grad = [0, 0];
         var frame = terrain ? reliefFrame(sun) : null;
-        var point = [];
+        var invert = engine.inverter();
+        var lonLat = [0, 0];
         for (var j = j0; j <= j1; j++) {
-            point[1] = (j + 0.5) * step;
-            var dy = point[1] - t[1];
+            var sy = (j + 0.5) * step;
+            var dy = sy - t[1];
             for (var i = i0; i <= i1; i++) {
-                point[0] = (i + 0.5) * step;
-                var dx = point[0] - t[0];
+                var sx = (i + 0.5) * step;
+                var dx = sx - t[0];
                 if (dx * dx + dy * dy > r2) continue;
-                // Off-disc points must be rejected by radius, as above: d3-geo clamps asin
-                // internally, so invert() returns finite (mirrored) coordinates outside it.
-                var coord = projection.invert(point);
-                if (!coord || !isFinite(coord[0])) continue;
+                // Off-disc points must be rejected by radius, as above: the inverse answers
+                // as d3-geo does, which clamps asin and so returns finite limb coordinates.
+                var coord = invert(sx, sy, lonLat);
+                if (!isFinite(coord[0])) continue;
                 var nx = dx / r, ny = -dy / r;
                 var z2 = 1 - nx * nx - ny * ny;
                 var nz = z2 > 0 ? Math.sqrt(z2) : 0;
                 var lit = nx * sun[0] + ny * sun[1] + nz * sun[2];
                 var relief = 1;
-                if (frame) {
+                if (frame && lit > 0) {
                     terrain.gradient(coord[0], coord[1], grad);
                     relief = reliefFactor(lit, nx, ny, nz, frame, grad);
                 }
                 day.sample(coord[0], coord[1], rgb);
-                if (night) night.sample(coord[0], coord[1], lights);
-                shade(rgb, lit, night ? lights : null, relief, out);
+                var cityLights = night && !fullDaylight(lit) ? lights : null;
+                if (cityLights) night.sample(coord[0], coord[1], lights);
+                shade(rgb, lit, cityLights, relief, out);
                 var k = (j * w + i) * 4;
                 data[k] = out[0];
                 data[k + 1] = out[1];
@@ -1048,38 +1073,43 @@
         var len = Math.sqrt(sun[0] * sun[0] + sun[1] * sun[1]);
         // Sun behind the globe and centred: no lit limb anywhere, so no glow at all.
         if (sun[2] < -0.55 && len < 0.2) return;
+        // Zoomed in until even the farthest corner of the viewport lies inside the ring's
+        // inner radius, where the gradient is its first, fully transparent stop: nothing
+        // drawn below could reach a visible pixel.
+        var fx = Math.max(t[0], view.width - t[0]), fy = Math.max(t[1], view.height - t[1]);
+        if (fx * fx + fy * fy < r * 0.955 * r * 0.955) return;
 
-        var glow = document.createElement("canvas");
-        var dpr = window.devicePixelRatio || 1;
-        glow.width = view.width * dpr;
-        glow.height = view.height * dpr;
-        var g = glow.getContext("2d");
-        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        // Straight onto #lines. drawMap clears it immediately before calling here and draws
+        // nothing else on it for a renderer layer, so the destination-in mask below acts on
+        // exactly what a scratch canvas would have held — and the scratch canvas this used
+        // to allocate per call was the full viewport at device resolution (21 MB at
+        // 1440×900 on a 2x screen), once per drag frame, plus a full-viewport copy back.
+        ctx.save();
 
         // Narrow on purpose: an atmosphere is 100 km on a 6371 km globe, so anything wider
         // than a percent or two of the radius stops reading as a limb and starts reading as
         // haze over the continents. The gradient spans 0.955r…1.06r, which puts the surface
         // itself at 0.43 of the way through it.
-        var ring = g.createRadialGradient(t[0], t[1], r * 0.955, t[0], t[1], r * 1.06);
+        var ring = ctx.createRadialGradient(t[0], t[1], r * 0.955, t[0], t[1], r * 1.06);
         ring.addColorStop(0.00, "rgba(90, 150, 235, 0)");
         ring.addColorStop(0.36, "rgba(120, 180, 255, 0.14)");   // just inside the edge
         ring.addColorStop(0.43, "rgba(180, 214, 255, 0.34)");   // the edge itself
         ring.addColorStop(0.55, "rgba(120, 180, 255, 0.16)");
         ring.addColorStop(1.00, "rgba(90, 150, 235, 0)");       // halo fading into space
-        g.fillStyle = ring;
-        g.fillRect(0, 0, view.width, view.height);
+        ctx.fillStyle = ring;
+        ctx.fillRect(0, 0, view.width, view.height);
 
         var ux = len > 1e-6 ? sun[0] / len : 0, uy = len > 1e-6 ? -sun[1] / len : 0;
         var span = r * 0.45;
-        var mask = g.createLinearGradient(t[0] - ux * span, t[1] - uy * span,
-                                          t[0] + ux * span, t[1] + uy * span);
+        var mask = ctx.createLinearGradient(t[0] - ux * span, t[1] - uy * span,
+                                            t[0] + ux * span, t[1] + uy * span);
         mask.addColorStop(0, "rgba(0, 0, 0, 0)");
         mask.addColorStop(1, "rgba(0, 0, 0, 1)");
-        g.globalCompositeOperation = "destination-in";
-        g.fillStyle = mask;
-        g.fillRect(0, 0, view.width, view.height);
+        ctx.globalCompositeOperation = "destination-in";
+        ctx.fillStyle = mask;
+        ctx.fillRect(0, 0, view.width, view.height);
 
-        ctx.drawImage(glow, 0, 0, view.width, view.height);
+        ctx.restore();
     }
 
     // ------------------------------------------------------------------------------------------------

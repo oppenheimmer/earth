@@ -74,6 +74,20 @@
                 p.catch(function () { });
                 pending[url] = p;
             });
+            // The three topologies every layer waits on before its first frame, for the same
+            // reason: wind.js used to request them only after d3, topojson and itself had
+            // downloaded and run. Same URLs (they stay in the repo, never in R2) and the same
+            // options its loadTopology() passes; a failed one is simply requested again there.
+            [["data/earth-topo.json", { cache: "no-cache" }],
+                ["data/countries-50m.json"],
+                ["data/countries-110m.json"]].forEach(function (t) {
+                var p = fetch(t[0], t[1]).then(function (r) {
+                    if (!r.ok) throw new Error("HTTP " + r.status);
+                    return r.json();
+                });
+                p.catch(function () { });
+                pending[t[0]] = p;
+            });
             (IMAGES[id] || []).forEach(function (name) {
                 var img = new Image();
                 img.crossOrigin = "anonymous";   // must match sunlight.js, or it refetches
@@ -84,7 +98,7 @@
                 files: FILES,
                 images: IMAGES,
                 // Single-use: hand the promise over and forget it, so nothing is retained
-                // after the layer it belongs to has been built.
+                // after the layer or topology it belongs to has been built.
                 take: function (url) {
                     var p = pending[url];
                     delete pending[url];

@@ -195,7 +195,9 @@ boot. `public/js/menu.js` only translates clicks into events; the engine owns al
    speed, which sizes the particle streak guard. `buildScalarGrid()` does the same for
    single-record scalar files. Political borders come from
    `topojson.mesh(countries, (a, b) => a !== b)` (internal boundaries only, coastlines excluded)
-   and the ocean layers' landmass from `topojson.merge` of all country polygons.
+   and the ocean layers' landmass from each topology's `land` object — world-atlas builds it as
+   the merge of all country polygons, so decoding it gives exactly the `topojson.merge` result
+   (checked coordinate for coordinate by `test/topology.test.mjs`) without redoing the merge.
 2. **Map layers** — orthographic projection (`d3.geoOrthographic`, clip angle 90°, fitted scale
    `min(width, height) × 0.42`). Sphere fill (`#101018`), sphere outline and graticule draw on
    `#map` *below* the color overlay; coastlines (1.6 px, full white), country borders and lakes
@@ -1122,7 +1124,9 @@ S3-compatible pair, which cannot deploy a Worker.
   a 16 ms heartbeat gets **zero ticks** — a hard freeze, arriving right after a zoom gesture.
   Through `js/detail-worker.js` the worst tick is 17 ms. It costs latency to buy that: the result
   lands ~1.6 s after the request instead of 0.44 s, almost all of it structured-clone
-  serialisation of three GeoJSON objects that are millions of two-element arrays. The right trade
+  serialisation of three GeoJSON objects that are millions of two-element arrays. (Since
+  2026-12-04 the worker no longer imports d3, merges the countries or rewinds rings — see
+  [Changes](#2026-12-04) — which took that latency from 1.01 to 0.71 s on the same machine.) The right trade
   *here* — the globe is already drawn in 50m detail and nothing is blocked on the sharpening — and
   the wrong one for anything on the boot path. The inline build stays as a fallback, because
   Workers cannot be constructed from `file:`.
@@ -1241,6 +1245,62 @@ Each entry is root cause → fix, with how it was verified.
 
 ## Changes
 
+### 2026-12-04
+
+A CPU and boot pass in which no pixel moved. Every settled view the render suites fingerprint —
+eight layer families on desktop and on phone — hashes identical to the previous commit, as do
+seven more taken for this pass (10m land fill at 8×, a 12× deep crop, the terminator at 3×,
+HiDPI); particle physics and sunlight physics compare identical, and acuity is unchanged.
+Measured against the previous commit, which is byte-for-byte what was live, in headless
+Chromium with the builds alternating (medians):
+
+| | before | after |
+|---|---:|---:|
+| Settled RealView render, 900×700 @1x (Daylight / Night Lights / Relief) | 318 / 326 / 365 ms | 100 / 145 / 147 ms |
+| Settled RealView render, 1440×900 @2x | 1581 / 1910 / 1768 ms | 586 / 717 / 607 ms |
+| Settled weather render, @1x (surface wind / 450 m current) | 260 / 437 ms | 210 / 328 ms |
+| Settled weather render, @2x | 382 / 735 ms | 333 / 538 ms |
+| Main-thread work per RealView drag frame, @1x / @2x | 27–29 / 146–151 ms | 19 / 116–121 ms |
+| Main-thread work per surface-wind drag frame, @1x / @2x | 29 / 79 ms | 26 / 71 ms |
+| Cold boot to first globe, 20 Mbps / 40 ms RTT (wind / Daylight) | 680 / 668 ms | 534 / 508 ms |
+| Cold boot to first Daylight frame | 1468 ms | 1159 ms |
+| 10m detail meshes ready after the request | 1007 ms | 713 ms |
+| Renderer peak memory, Relief @2x | 674 MB | 630 MB |
+
+Cold boot to the first *wind* frame is unchanged (1974 → 1988 ms, the samples overlap
+completely): it waits on the 1.9 MB dataset itself, which nothing here touches.
+
+- **`orthoInverter()` stands in for `projection.invert` on every rendered pixel** — RealView's
+  render and drag preview, the weather interpolation and its preview. The projection is always
+  orthographic, so a pixel is a point on the disc lifted onto the facing hemisphere and carried
+  back by the inverse rotation: three view axes taken once per pass, then one sqrt, one atan2
+  and one asin, against d3's ten-odd trig calls. 4.9× faster; agrees with d3 to 1e-11° worst
+  case. `test/topology.test.mjs` holds it to d3's answer, limb and off-disc annulus included.
+- **RealView skips work that cannot change a pixel.** `reliefFactor` is exactly 1 on the night
+  side, so the terrain gradient is no longer read there; in full daylight the night lights are
+  multiplied by an exact 0, so they are no longer sampled, and `shade()` drops the night and
+  twilight terms, which are exact zeros there. Bit-identical by construction, then by hash.
+- **The limb glow paints straight onto `#lines`** instead of a full-viewport scratch canvas
+  allocated per call (21 MB at 1440×900 @2x, once per drag frame), and is skipped when the
+  whole viewport lies inside the ring's transparent core.
+- **The three boot topologies are requested from `<head>`**, beside the weather prefetch, rather
+  than after d3, topojson and `wind.js` had downloaded and run. `loadTopology()` takes the
+  prefetched request and makes it again itself if that one failed.
+- **The land polygon comes from each topology's own `objects.land`**, which world-atlas builds as
+  the merge of the countries — identical coordinate for coordinate, without the merge (50m:
+  21 → 2.8 ms of boot). The three backwards 10m rings are rewound in `countries-10m.json`
+  itself, so `js/detail-worker.js` no longer imports d3, merges or runs the `geoArea` scan.
+- **RealView's two scripts download side by side**, still executing in order, instead of the
+  second waiting for the first to finish loading.
+- Decode surfaces are released as soon as their pixels are read back, and the graticule is
+  built once instead of per drag frame.
+
+Not changed, on purpose: anything that would move a pixel, and anything that could not be
+verified from here. That includes the Worker: the deployed `earth-data` Worker is still the
+2026-08-24 build (its CORS headers say so), and it answers revalidations from the edge cache in
+~110 ms. The 2026-09-11 Worker in `worker/` sends every conditional request to R2 instead, so it
+should gain a cache-aware path for `If-None-Match`/`If-Modified-Since` before it is deployed.
+
 ### 2026-08-24 (later)
 
 The Worker went live, and taking it live reversed the compression design.
@@ -1339,7 +1399,10 @@ touches all three refresh scripts and `buildGrid` — worth revisiting on its ow
     3 of 4044 polygons wound backwards (50m/110m are clean) — d3-geo reads each as the sphere's
     complement, which flooded the ocean layers' charcoal land fill across the whole globe until
     a rewind pass (reverse every ring of any polygon whose `d3.geoArea` exceeds τ) restored
-    them; verified numerically (41.31 → 3.61 sr) and visually (Kuroshio at 12×).
+    them; verified numerically (41.31 → 3.61 sr) and visually (Kuroshio at 12×). That pass now
+    runs once, offline: the three polygons are rewound inside `countries-10m.json` itself, the
+    page decodes the land as-is, and `test/topology.test.mjs` fails if a fresh upstream copy
+    brings the backwards rings back.
   - **Calm blue, third pass — measured instead of eyeballed.** The royal blue above was still
     lighter and more cyan than the reference: sampled on calm ocean, nullschool reads `#202D91`
     where this globe read `#30479D`. Rather than nudge by eye again, the composite was inverted.
